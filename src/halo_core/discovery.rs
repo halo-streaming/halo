@@ -23,13 +23,9 @@ pub async fn discover_external_addr(
         .context("failed to clone UDP socket for discovery")?;
     let runtime = quinn::default_runtime().context("no async runtime available")?;
 
-    let mut endpoint = quinn::Endpoint::new(
-        quinn::EndpointConfig::default(),
-        None,
-        sock_clone,
-        runtime,
-    )
-    .context("failed to create discovery QUIC endpoint")?;
+    let mut endpoint =
+        quinn::Endpoint::new(quinn::EndpointConfig::default(), None, sock_clone, runtime)
+            .context("failed to create discovery QUIC endpoint")?;
 
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     // shortcut: skips TLS cert verification for self-signed discovery server, pin server cert/key before production

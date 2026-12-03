@@ -1,5 +1,7 @@
-use anyhow::Result;
-use moq_native_ietf::{quic, reexports::anyhow::Context, tls};
+//! MoQ stream subscriber.
+
+use anyhow::{Context, Result};
+use moq_native_ietf::{quic, tls};
 use moq_transport::{serve, session::Subscriber};
 use std::net::{SocketAddr, UdpSocket};
 use std::time::Duration;
@@ -7,9 +9,29 @@ use tokio::io::AsyncWrite;
 use tracing::{Level, event};
 use url::Url;
 
-/// Connect to a MoQ publisher over raw QUIC, subscribe to a stream
-/// and write the received fMP4 bytes to `output`.
-pub async fn subscribe<O>(
+/// Connects to a MoQ publisher over raw QUIC, subscribes to its announced stream,
+/// and writes the received fragmented MP4 bytes into `output`.
+///
+/// The future runs until the stream or session ends. Callers that want interactive
+/// cancellation (such as Ctrl+C in a CLI or a stop button in a GUI) should cancel
+/// or `tokio::select!` this future.
+///
+/// # Examples
+/// ```no_run
+/// # async fn run(ticket: &str) -> anyhow::Result<()> {
+/// let addr = halo::parse_ticket(ticket)?;
+/// halo::subscribe(addr, tokio::io::stdout()).await
+/// # }
+/// ```
+pub async fn subscribe<W>(addr: SocketAddr, output: W) -> Result<()>
+where
+    W: AsyncWrite + Send + Unpin + 'static,
+{
+    subscribe_with_discovery(addr, output, None).await
+}
+
+/// Connect to a MoQ publisher and optionally discover the subscriber's external address.
+pub async fn subscribe_with_discovery<O>(
     addr: SocketAddr,
     output: O,
     discovery: Option<SocketAddr>,
@@ -47,12 +69,11 @@ where
     let url = Url::parse(&format!("moqt://{addr}"))?;
     event!(Level::INFO, "connecting to {url}");
 
-    // Try to connect to the moqt:// url
     let (session, cid, transport) = endpoint
         .client
         .connect(&url, None)
         .await
-        .with_context(|| format!("failed to connect"))?;
+        .context("failed to connect")?;
     event!(Level::INFO, "connected, cid={cid}");
 
     let (session, subscriber) = Subscriber::connect(session, transport)
@@ -63,7 +84,6 @@ where
         // The publisher announces its namespace right after setup. Wait for it, accept it,
         // and subscribe to that namespace.
         let mut announces = subscriber.clone();
-        // moq-transport gives us a good abstraction to just fetch the last published namespace
         let mut announced =
             tokio::time::timeout(Duration::from_secs(10), announces.published_namespace())
                 .await
