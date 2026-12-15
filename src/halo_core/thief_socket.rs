@@ -4,6 +4,7 @@ use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use anyhow::Result;
 use quinn::udp::{RecvMeta, Transmit};
@@ -12,15 +13,19 @@ use tokio::sync::mpsc;
 
 use crate::halo_protocol::punch::{PunchPacket, encode_punch, parse_punch};
 
+const PUNCH_CHANNEL_CAPACITY: usize = 64;
+pub const DEFAULT_PUNCH_COUNT: usize = 8;
+pub const DEFAULT_PUNCH_INTERVAL: Duration = Duration::from_millis(150);
+
 /// Mini-MagicSock wrapping Quinn's `AsyncUdpSocket`.
 ///
-/// - `poll_recv`: steals incoming `HALO_PUNCH` datagrams onto a channel and forwards
+/// - `poll_recv`: steals incoming `HALO_PUNCH` datagrams onto a bounded channel and forwards
 ///   all other datagrams (QUIC/MoQ) untouched to Quinn.
 /// - `ThiefHandle::punch_peer`: sends `HALO_PUNCH` datagrams out of the exact same
 ///   UDP socket to open stateful IPv6 firewalls.
 pub struct ThiefSocket {
     inner: Arc<dyn AsyncUdpSocket>,
-    punch_tx: mpsc::UnboundedSender<PunchPacket>,
+    punch_tx: mpsc::Sender<PunchPacket>,
 }
 
 impl fmt::Debug for ThiefSocket {
@@ -31,11 +36,17 @@ impl fmt::Debug for ThiefSocket {
     }
 }
 
+/// Cloneable handle to send `HALO_PUNCH` datagrams out of a [`ThiefSocket`].
+#[derive(Clone)]
+pub struct ThiefSender {
+    socket: Arc<OnceLock<Arc<dyn AsyncUdpSocket>>>,
+}
+
 /// Control handle paired with a [`ThiefSocket`] to send `HALO_PUNCH` packets and
 /// receive intercepted punches.
 pub struct ThiefHandle {
-    socket: Arc<OnceLock<Arc<dyn AsyncUdpSocket>>>,
-    punch_rx: mpsc::UnboundedReceiver<PunchPacket>,
+    sender: ThiefSender,
+    punch_rx: mpsc::Receiver<PunchPacket>,
 }
 
 /// Create a `(socket_wrapper_fn, ThiefHandle)` pair ready for
@@ -44,7 +55,7 @@ pub fn thief_socket_pair() -> (
     impl Fn(Arc<dyn AsyncUdpSocket>) -> Arc<dyn AsyncUdpSocket> + Send + Sync + 'static,
     ThiefHandle,
 ) {
-    let (punch_tx, punch_rx) = mpsc::unbounded_channel();
+    let (punch_tx, punch_rx) = mpsc::channel(PUNCH_CHANNEL_CAPACITY);
     let socket = Arc::new(OnceLock::new());
     let slot = socket.clone();
 
@@ -56,10 +67,16 @@ pub fn thief_socket_pair() -> (
         })
     };
 
-    (wrapper, ThiefHandle { socket, punch_rx })
+    (
+        wrapper,
+        ThiefHandle {
+            sender: ThiefSender { socket },
+            punch_rx,
+        },
+    )
 }
 
-impl ThiefHandle {
+impl ThiefSender {
     /// Send a `HALO_PUNCH` datagram to `target` from the same UDP socket Quinn uses.
     pub async fn punch_peer(&self, target: SocketAddr, node_id: [u8; 32]) -> Result<()> {
         let sock = self
@@ -88,6 +105,37 @@ impl ThiefHandle {
                 Err(e) => return Err(e.into()),
             }
         }
+    }
+
+    /// Send a burst of `HALO_PUNCH` packets to `target` to open stateful firewalls.
+    pub async fn punch_burst(
+        &self,
+        target: SocketAddr,
+        node_id: [u8; 32],
+        count: usize,
+        interval: Duration,
+    ) {
+        for i in 0..count {
+            if let Err(err) = self.punch_peer(target, node_id).await {
+                tracing::warn!(%target, attempt = i + 1, "failed to send HALO_PUNCH: {err:#}");
+                return;
+            }
+            if i + 1 < count {
+                tokio::time::sleep(interval).await;
+            }
+        }
+    }
+}
+
+impl ThiefHandle {
+    /// Clone a sender handle for spawning concurrent hole-punch bursts.
+    pub fn sender(&self) -> ThiefSender {
+        self.sender.clone()
+    }
+
+    /// Send a `HALO_PUNCH` datagram to `target` from the same UDP socket Quinn uses.
+    pub async fn punch_peer(&self, target: SocketAddr, node_id: [u8; 32]) -> Result<()> {
+        self.sender.punch_peer(target, node_id).await
     }
 
     /// Receive the next intercepted `HALO_PUNCH` datagram.
@@ -129,7 +177,11 @@ impl AsyncUdpSocket for ThiefSocket {
                     // Single datagram (common path)
                     if let Some(punch) = parse_punch(m.addr, &bufs[i][..m.len]) {
                         tracing::debug!(from = %punch.from, "intercepted HALO_PUNCH");
-                        let _ = self.punch_tx.send(punch);
+                        if let Err(mpsc::error::TrySendError::Full(_)) =
+                            self.punch_tx.try_send(punch)
+                        {
+                            tracing::debug!(from = %m.addr, "dropped HALO_PUNCH: channel full");
+                        }
                         continue;
                     }
                 } else {
@@ -140,7 +192,11 @@ impl AsyncUdpSocket for ThiefSocket {
                         let end = (offset + stride).min(m.len);
                         if let Some(punch) = parse_punch(m.addr, &bufs[i][offset..end]) {
                             tracing::debug!(from = %punch.from, "intercepted HALO_PUNCH");
-                            let _ = self.punch_tx.send(punch);
+                            if let Err(mpsc::error::TrySendError::Full(_)) =
+                                self.punch_tx.try_send(punch)
+                            {
+                                tracing::debug!(from = %m.addr, "dropped HALO_PUNCH: channel full");
+                            }
                         } else {
                             if kept != offset {
                                 bufs[i].copy_within(offset..end, kept);
@@ -184,5 +240,74 @@ impl AsyncUdpSocket for ThiefSocket {
 
     fn may_fragment(&self) -> bool {
         self.inner.may_fragment()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::UdpSocket;
+
+    #[tokio::test]
+    async fn punch_peer_fails_before_endpoint_attached() {
+        let (_wrapper, thief) = thief_socket_pair();
+        let target: SocketAddr = "[::1]:4443".parse().unwrap();
+        assert!(thief.punch_peer(target, [1u8; 32]).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn punch_burst_sends_and_thief_intercepts_punches() {
+        let std_sock = UdpSocket::bind("[::1]:0").unwrap();
+        let quic_addr = std_sock.local_addr().unwrap();
+        let runtime = quinn::default_runtime().unwrap();
+        let inner = runtime.wrap_udp_socket(std_sock).unwrap();
+
+        let (wrapper, mut thief) = thief_socket_pair();
+        let wrapped = wrapper(inner);
+        let _endpoint = quinn::Endpoint::new_with_abstract_socket(
+            quinn::EndpointConfig::default(),
+            None,
+            wrapped,
+            runtime,
+        )
+        .unwrap();
+
+        let peer = tokio::net::UdpSocket::bind("[::1]:0").await.unwrap();
+        let peer_addr = peer.local_addr().unwrap();
+        let my_id = [0xAA; 32];
+        let peer_id = [0xBB; 32];
+
+        // Outbound burst via cloneable ThiefSender
+        let sender = thief.sender();
+        sender
+            .punch_burst(peer_addr, my_id, 3, Duration::from_millis(10))
+            .await;
+
+        let mut buf = [0u8; 64];
+        for _ in 0..3 {
+            let (n, from) = tokio::time::timeout(Duration::from_secs(1), peer.recv_from(&mut buf))
+                .await
+                .expect("timed out waiting for HALO_PUNCH")
+                .unwrap();
+            assert_eq!(from, quic_addr);
+            assert_eq!(
+                parse_punch(from, &buf[..n]),
+                Some(PunchPacket {
+                    from: quic_addr,
+                    node_id: Some(my_id),
+                })
+            );
+        }
+
+        // Inbound punch stolen before Quinn sees it
+        peer.send_to(&encode_punch(&peer_id), quic_addr)
+            .await
+            .unwrap();
+        let stolen = tokio::time::timeout(Duration::from_secs(1), thief.recv_punch())
+            .await
+            .expect("timed out waiting for intercepted HALO_PUNCH")
+            .expect("punch channel closed");
+        assert_eq!(stolen.from, peer_addr);
+        assert_eq!(stolen.node_id, Some(peer_id));
     }
 }
