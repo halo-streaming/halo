@@ -90,12 +90,26 @@ struct Hub {
 /// Create with [`Publisher::bind`], share [`Publisher::ticket`] with subscribers,
 /// and await [`Publisher::run`].
 pub struct Publisher {
-    file: PathBuf,
+    source: VideoSource,
     ticket: String,
     server: quic::Server,
     chat_listener: std::net::TcpListener,
     chat_tx: broadcast::Sender<ChatMessage>,
     _cert_dir: tempfile::TempDir,
+}
+
+enum VideoSource {
+    File(PathBuf),
+    Camera(PathBuf),
+}
+
+impl VideoSource {
+    fn description(&self) -> String {
+        match self {
+            Self::File(path) => format!("file: {}", path.display()),
+            Self::Camera(path) => format!("camera: {}", path.display()),
+        }
+    }
 }
 
 impl Publisher {
@@ -105,9 +119,32 @@ impl Publisher {
     /// Must be called inside a Tokio runtime.
     pub fn bind(file: impl AsRef<Path>, node_id: [u8; 32]) -> Result<Self> {
         let path = file.as_ref();
-        // shortcut: checks file existence only, not MP4 container validity; upgrade when adding pre-flight probing
         anyhow::ensure!(path.is_file(), "video file not found: {}", path.display());
+        Self::bind_source(VideoSource::File(path.to_path_buf()), node_id)
+    }
 
+    /// Binds a Linux V4L2 camera or video capture device.
+    ///
+    /// `device` is usually a path such as `/dev/video0`. The system FFmpeg
+    /// installation must include the `v4l2` input device.
+    ///
+    /// Must be called inside a Tokio runtime.
+    pub fn bind_camera(device: impl AsRef<Path>, node_id: [u8; 32]) -> Result<Self> {
+        #[cfg(target_os = "linux")]
+        {
+            let path = device.as_ref();
+            anyhow::ensure!(path.exists(), "video device not found: {}", path.display());
+            Self::bind_source(VideoSource::Camera(path.to_path_buf()), node_id)
+        }
+
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (device, node_id);
+            anyhow::bail!("camera streaming is currently supported on Linux only");
+        }
+    }
+
+    fn bind_source(source: VideoSource, node_id: [u8; 32]) -> Result<Self> {
         let dir = tempfile::tempdir().context("failed to create temp dir for certificate")?;
         let (cert, key) = write_self_signed(dir.path())?;
 
@@ -147,13 +184,13 @@ impl Publisher {
 
         tracing::info!(
             listen = %server.local_addr()?,
-            file = %path.display(),
+            source = %source.description(),
             ticket = %ticket,
             "publisher ready, waiting for subscribers"
         );
 
         Ok(Self {
-            file: path.to_path_buf(),
+            source,
             ticket,
             server,
             chat_listener,
@@ -180,7 +217,7 @@ impl Publisher {
         self.chat_tx.subscribe()
     }
 
-    /// Accepts subscribers and streams the video file via `ffmpeg` until stopped or an error occurs.
+    /// Accepts subscribers and streams the configured source via `ffmpeg` until stopped or an error occurs.
     ///
     /// Callers handle cancellation (e.g., Ctrl+C) by dropping or `tokio::select!`-ing this future.
     pub async fn run(self) -> Result<()> {
@@ -193,7 +230,7 @@ impl Publisher {
         });
 
         let Self {
-            file,
+            source,
             server,
             chat_listener,
             chat_tx,
@@ -205,7 +242,7 @@ impl Publisher {
         tokio::select! {
             res = accept_loop(server, hub.clone()) => res,
             res = run_chat(chat_listener, chat_tx) => res,
-            res = run_ffmpeg(&file, hub) => res,
+            res = run_ffmpeg(&source, hub) => res,
         }
     }
 }
@@ -390,24 +427,43 @@ async fn feed_peer(
     }
 }
 
-/// Turn the video file into fragmented MP4 with ffmpeg and hand it to the hub.
+/// Turn the video source into fragmented MP4 with ffmpeg and hand it to the hub.
 /// moq-pub expects a single H.264 video track in low-latency fMP4 (one fragment per
 /// frame) and doesn't handle EOF yet, so we re-encode to that shape and loop the input.
-async fn run_ffmpeg(file: &Path, hub: Arc<Hub>) -> Result<()> {
+async fn run_ffmpeg(source: &VideoSource, hub: Arc<Hub>) -> Result<()> {
     hub.first_peer.notified().await;
     tracing::info!("starting ffmpeg");
 
-    let mut child = Command::new("ffmpeg")
-        .args([
-            "-hide_banner", // no copyright/version
-            "-loglevel",
-            "error",
-            "-re", // read input at native frame rate
-            "-stream_loop",
-            "-1",
-            "-i", // input file
-        ])
-        .arg(file)
+    let mut command = Command::new("ffmpeg");
+    command.args(["-hide_banner", "-loglevel", "error"]);
+    match source {
+        VideoSource::File(path) => {
+            command.args(["-re", "-stream_loop", "-1", "-i"]);
+            command.arg(path);
+        }
+        VideoSource::Camera(device) => {
+            #[cfg(target_os = "linux")]
+            {
+                command.args([
+                    "-f",
+                    "v4l2",
+                    "-framerate",
+                    "30",
+                    "-video_size",
+                    "1280x720",
+                    "-i",
+                ]);
+                command.arg(device);
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = device;
+                anyhow::bail!("camera streaming is currently supported on Linux only");
+            }
+        }
+    }
+
+    let mut child = command
         .args([
             "-map",
             "0:v:0",
@@ -661,6 +717,12 @@ mod tests {
     #[test]
     fn bind_rejects_missing_video_file() {
         let res = Publisher::bind("/nonexistent/halo-missing-video.mp4", [0u8; 32]);
+        assert!(res.is_err());
+    }
+
+    #[test]
+    fn bind_camera_rejects_missing_device() {
+        let res = Publisher::bind_camera("/nonexistent/halo-missing-camera", [0u8; 32]);
         assert!(res.is_err());
     }
 
