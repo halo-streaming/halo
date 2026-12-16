@@ -1,16 +1,17 @@
 //! MoQ stream publisher.
 
 use std::io::Cursor;
-use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use bytes::{Bytes, BytesMut};
-use local_ip_address::local_ipv6;
 use mp4::ReadBox;
-use tokio::io::AsyncReadExt;
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::process::Command;
 use tokio::sync::{Notify, broadcast, watch};
 
@@ -22,6 +23,42 @@ use moq_transport::{
 };
 
 use crate::halo_protocol::node::{DEFAULT_PORT, encode_ticket};
+
+const MAX_CHAT_MESSAGE_BYTES: usize = 4096;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatMessage {
+    pub sender_id: String,
+    pub author: String,
+    pub content: String,
+}
+
+fn detect_publisher_ip() -> Result<IpAddr> {
+    let destinations = [
+        SocketAddr::new(IpAddr::V6("2001:4860:4860::8888".parse()?), 53),
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 53),
+    ];
+
+    let mut errors = Vec::new();
+    for destination in destinations {
+        let bind = match destination {
+            SocketAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+            SocketAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
+        };
+        match UdpSocket::bind(bind).and_then(|socket| {
+            socket.connect(destination)?;
+            socket.local_addr()
+        }) {
+            Ok(address) => return Ok(address.ip()),
+            Err(error) => errors.push(format!("{destination}: {error}")),
+        }
+    }
+
+    anyhow::bail!(
+        "impossible de détecter une adresse IPv6 ou IPv4 utilisable : {}",
+        errors.join("; ")
+    )
+}
 
 // fMP4 (moof + mdat) fragment
 // Every subscriber starts video playback at a keyframe (I-frame)
@@ -56,6 +93,8 @@ pub struct Publisher {
     file: PathBuf,
     ticket: String,
     server: quic::Server,
+    chat_listener: std::net::TcpListener,
+    chat_tx: broadcast::Sender<ChatMessage>,
     _cert_dir: tempfile::TempDir,
 }
 
@@ -80,13 +119,30 @@ impl Publisher {
         tls_args.key.push(key);
         let tls = tls_args.load()?;
 
-        // IPv6 gives each device a routable 128-bit address without NAT.
-        let bind = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), DEFAULT_PORT);
+        let ip = match std::env::var("HALO_PUBLISHER_IP") {
+            Ok(value) => value
+                .parse::<IpAddr>()
+                .with_context(|| format!("HALO_PUBLISHER_IP invalide : {value}"))?,
+            Err(std::env::VarError::NotPresent) => detect_publisher_ip()?,
+            Err(error) => {
+                return Err(error).context("impossible de lire HALO_PUBLISHER_IP");
+            }
+        };
+
+        let bind = match ip {
+            IpAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), DEFAULT_PORT),
+            IpAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), DEFAULT_PORT),
+        };
         let quic_config = quic::Config::new(bind, None, tls)?;
         let endpoint = quic::Endpoint::new(quic_config)?;
-
         let server = endpoint.server.context("TLS config missing")?;
-        let ip = local_ipv6().context("failed to determine the publisher IP")?;
+        let chat_listener = std::net::TcpListener::bind(bind)
+            .context("failed to bind chat TCP listener on the HALO port")?;
+        chat_listener
+            .set_nonblocking(true)
+            .context("failed to configure chat listener")?;
+        let (chat_tx, _) = broadcast::channel(128);
+
         let ticket = encode_ticket(&node_id, ip);
 
         tracing::info!(
@@ -100,6 +156,8 @@ impl Publisher {
             file: path.to_path_buf(),
             ticket,
             server,
+            chat_listener,
+            chat_tx,
             _cert_dir: dir,
         })
     }
@@ -112,6 +170,14 @@ impl Publisher {
     /// Returns the local socket address the QUIC server is listening on.
     pub fn local_addr(&self) -> Result<SocketAddr> {
         Ok(self.server.local_addr()?)
+    }
+
+    pub fn chat_sender(&self) -> broadcast::Sender<ChatMessage> {
+        self.chat_tx.clone()
+    }
+
+    pub fn subscribe_chat(&self) -> broadcast::Receiver<ChatMessage> {
+        self.chat_tx.subscribe()
     }
 
     /// Accepts subscribers and streams the video file via `ffmpeg` until stopped or an error occurs.
@@ -129,13 +195,103 @@ impl Publisher {
         let Self {
             file,
             server,
+            chat_listener,
+            chat_tx,
             _cert_dir,
             ..
         } = self;
+        let chat_listener = TcpListener::from_std(chat_listener)?;
 
         tokio::select! {
             res = accept_loop(server, hub.clone()) => res,
+            res = run_chat(chat_listener, chat_tx) => res,
             res = run_ffmpeg(&file, hub) => res,
+        }
+    }
+}
+
+async fn run_chat(listener: TcpListener, chat_tx: broadcast::Sender<ChatMessage>) -> Result<()> {
+    loop {
+        let (stream, _) = listener
+            .accept()
+            .await
+            .context("failed to accept chat client")?;
+        let chat_tx = chat_tx.clone();
+        tokio::spawn(async move {
+            if let Err(error) = serve_chat_peer(stream, chat_tx).await {
+                tracing::warn!("chat client disconnected: {error:#}");
+            }
+        });
+    }
+}
+
+async fn serve_chat_peer(stream: TcpStream, chat_tx: broadcast::Sender<ChatMessage>) -> Result<()> {
+    let (reader, mut writer) = stream.into_split();
+    let mut reader = BufReader::new(reader);
+    let mut outgoing = chat_tx.subscribe();
+
+    loop {
+        tokio::select! {
+            result = reader.read_u32() => {
+                let message_len = match result {
+                    Ok(message_len) => message_len as usize,
+                    Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
+                        return Ok(());
+                    }
+                    Err(error) => return Err(error).context("failed to read chat message size"),
+                };
+                anyhow::ensure!(
+                    message_len > 0 && message_len <= MAX_CHAT_MESSAGE_BYTES,
+                    "chat message exceeds the size limit"
+                );
+                let mut incoming = vec![0; message_len];
+                reader
+                    .read_exact(&mut incoming)
+                    .await
+                    .context("failed to read chat message body")?;
+                let message: ChatMessage = serde_json::from_slice(&incoming)
+                    .context("invalid chat message")?;
+                anyhow::ensure!(
+                    !message.sender_id.is_empty() && message.sender_id.len() <= 64,
+                    "invalid chat sender id"
+                );
+                anyhow::ensure!(
+                    !message.author.is_empty() && message.author.len() <= 64,
+                    "invalid chat author"
+                );
+                anyhow::ensure!(
+                    !message.content.trim().is_empty()
+                        && message.content.len() <= 2048,
+                    "invalid chat content"
+                );
+                chat_tx
+                    .send(message)
+                    .context("no connected chat clients")?;
+            }
+            result = outgoing.recv() => {
+                match result {
+                    Ok(message) => {
+                        let encoded = serde_json::to_vec(&message)
+                            .context("failed to encode chat message")?;
+                        anyhow::ensure!(
+                            encoded.len() <= MAX_CHAT_MESSAGE_BYTES,
+                            "chat message exceeds the size limit"
+                        );
+                        writer
+                            .write_u32(encoded.len() as u32)
+                            .await
+                            .context("failed to send chat message size")?;
+                        writer
+                            .write_all(&encoded)
+                            .await
+                            .context("failed to send chat message")?;
+                    }
+                    Err(broadcast::error::RecvError::Lagged(missed)) => {
+                        anyhow::bail!("chat client missed {missed} messages");
+                    }
+                    Err(broadcast::error::RecvError::Closed) => return Ok(()),
+                }
+            }
         }
     }
 }
@@ -506,5 +662,54 @@ mod tests {
     fn bind_rejects_missing_video_file() {
         let res = Publisher::bind("/nonexistent/halo-missing-video.mp4", [0u8; 32]);
         assert!(res.is_err());
+    }
+
+    #[tokio::test]
+    async fn chat_messages_are_broadcast_to_connected_clients() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (chat_tx, _) = broadcast::channel(8);
+
+        let server_tx = chat_tx.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                let chat_tx = server_tx.clone();
+                tokio::spawn(async move {
+                    let _ = serve_chat_peer(stream, chat_tx).await;
+                });
+            }
+        });
+
+        let mut first = TcpStream::connect(address).await.unwrap();
+        let mut second = TcpStream::connect(address).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            while chat_tx.receiver_count() < 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let expected = ChatMessage {
+            sender_id: "viewer-1".to_owned(),
+            author: "Viewer".to_owned(),
+            content: "Bonjour".to_owned(),
+        };
+        let encoded = serde_json::to_vec(&expected).unwrap();
+        first.write_u32(encoded.len() as u32).await.unwrap();
+        first.write_all(&encoded).await.unwrap();
+
+        for client in [&mut first, &mut second] {
+            let size = client.read_u32().await.unwrap() as usize;
+            let mut received = vec![0; size];
+            client.read_exact(&mut received).await.unwrap();
+            let received: ChatMessage = serde_json::from_slice(&received).unwrap();
+            assert_eq!(received.sender_id, expected.sender_id);
+            assert_eq!(received.author, expected.author);
+            assert_eq!(received.content, expected.content);
+        }
+
+        server.abort();
     }
 }

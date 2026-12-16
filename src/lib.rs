@@ -45,6 +45,6 @@ pub mod halo_core;
 pub mod halo_protocol;
 
 pub use halo_core::keypair::Keypair;
-pub use halo_core::publisher::Publisher;
+pub use halo_core::publisher::{ChatMessage, Publisher};
 pub use halo_core::subscriber::subscribe;
 pub use halo_protocol::node::{Ticket, decode_ticket, encode_ticket, parse_ticket};
