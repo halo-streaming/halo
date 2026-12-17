@@ -1,7 +1,7 @@
 //! MoQ stream publisher.
 
 use std::io::Cursor;
-use std::net::{IpAddr, Ipv6Addr, SocketAddr, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -21,6 +21,8 @@ use moq_transport::{
     session::{Publisher as MoqPublisher, Transport, transport::Session as TransportSession},
 };
 
+use crate::halo_core::discovery::PublisherRegistration;
+use crate::halo_core::thief_socket::{DEFAULT_PUNCH_COUNT, DEFAULT_PUNCH_INTERVAL};
 use crate::halo_protocol::node::{DEFAULT_PORT, encode_ticket};
 
 // fMP4 (moof + mdat) fragment
@@ -58,6 +60,7 @@ pub struct Publisher {
     ticket: String,
     server: quic::Server,
     thief: crate::halo_core::thief_socket::ThiefHandle,
+    registration: Option<PublisherRegistration>,
     _cert_dir: tempfile::TempDir,
 }
 
@@ -76,13 +79,18 @@ impl Publisher {
         Self::bind_with_socket(path, node_id, socket, ip)
     }
 
-    /// Binds the publisher and optionally discovers its externally visible IP address.
+    /// Binds the publisher and optionally discovers its externally visible IP address
+    /// and registers with a `halo-discovery` rendezvous server.
     pub async fn bind_with_discovery(
         file: impl AsRef<Path>,
         node_id: [u8; 32],
         discovery: Option<SocketAddr>,
     ) -> Result<Self> {
-        let bind = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), DEFAULT_PORT);
+        let bind = if discovery.is_some_and(|s| s.is_ipv4()) {
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), DEFAULT_PORT)
+        } else {
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), DEFAULT_PORT)
+        };
         Self::bind_with(file.as_ref(), node_id, bind, None, discovery).await
     }
 
@@ -98,17 +106,28 @@ impl Publisher {
         let socket = UdpSocket::bind(bind)
             .with_context(|| format!("failed to bind UDP socket to {bind}"))?;
 
-        let ip = match (advertise_ip, discovery) {
+        let observed = match discovery {
+            Some(server) => Some(
+                crate::halo_core::discovery::discover_external_addr(&socket, server).await?,
+            ),
+            None => None,
+        };
+
+        let ip = match (advertise_ip, observed) {
             (Some(ip), _) => ip,
-            (None, Some(server)) => {
-                crate::halo_core::discovery::discover_external_addr(&socket, server)
-                    .await?
-                    .ip()
-            }
+            (None, Some(addr)) => addr.ip(),
             (None, None) => IpAddr::V6(detect_publisher_ipv6()?),
         };
 
-        Self::bind_with_socket(path, node_id, socket, ip)
+        // Start MoQ + ThiefSocket before registering so incoming punches/connections can be handled immediately.
+        let mut publisher = Self::bind_with_socket(path, node_id, socket, ip)?;
+        if let (Some(server), Some(moq_addr)) = (discovery, observed) {
+            let reg =
+                crate::halo_core::discovery::register_publisher(server, node_id, moq_addr).await?;
+            publisher.registration = Some(reg);
+        }
+
+        Ok(publisher)
     }
 
     fn bind_with_socket(
@@ -146,6 +165,7 @@ impl Publisher {
             server,
             ticket,
             thief,
+            registration: None,
             _cert_dir: dir,
         })
     }
@@ -157,7 +177,7 @@ impl Publisher {
 
     /// Returns the local socket address the QUIC server is listening on.
     pub fn local_addr(&self) -> Result<SocketAddr> {
-        Ok(self.server.local_addr()?)
+        self.server.local_addr()
     }
 
     /// Send a `HALO_PUNCH` UDP datagram from this publisher's QUIC socket to open a firewall pinhole.
@@ -172,7 +192,17 @@ impl Publisher {
     /// Accepts subscribers and streams the video file via `ffmpeg` until stopped or an error occurs.
     ///
     /// Callers handle cancellation (e.g., Ctrl+C) by dropping or `tokio::select!`-ing this future.
-    pub async fn run(mut self) -> Result<()> {
+    pub async fn run(self) -> Result<()> {
+        let Self {
+            file,
+            node_id,
+            server,
+            mut thief,
+            registration,
+            _cert_dir,
+            ..
+        } = self;
+
         // The init segment is shared for all subscribers so they can decode the stream properly
         let (init, _) = watch::channel(None); // It gets populated when the first subscriber comes
         // Broadcast channel for fragments, so every subscriber can read from it at the same time. Max fragments is 1024 (because why not + audio track)
@@ -183,18 +213,55 @@ impl Publisher {
             first_peer: Notify::new(),
         });
 
+        let punch_sender = thief.sender();
         let punch_loop = async {
-            while let Some(punch) = self.thief.recv_punch().await {
+            while let Some(punch) = thief.recv_punch().await {
                 tracing::info!(from = %punch.from, has_node_id = punch.node_id.is_some(), "received HALO_PUNCH");
             }
             std::future::pending::<Result<()>>().await
         };
 
-        tokio::select! {
-            res = accept_loop(self.server, hub.clone()) => res,
-            res = run_ffmpeg(&self.file, hub) => res,
+        let rendezvous_loop = async move {
+            if let Some(mut reg) = registration {
+                // shortcut: no auto-reconnect if halo-discovery disconnects mid-stream; existing MoQ viewers stay connected
+                loop {
+                    match reg.next_incoming_peer().await {
+                        Ok(Some(sub_addr)) => {
+                            tracing::info!(peer = %sub_addr, "rendezvous announced incoming peer; punching firewall");
+                            let sender = punch_sender.clone();
+                            tokio::spawn(async move {
+                                sender
+                                    .punch_burst(
+                                        sub_addr,
+                                        node_id,
+                                        DEFAULT_PUNCH_COUNT,
+                                        DEFAULT_PUNCH_INTERVAL,
+                                    )
+                                    .await;
+                            });
+                        }
+                        Ok(None) => {
+                            tracing::warn!("discovery control stream closed; continuing without rendezvous");
+                            break;
+                        }
+                        Err(err) => {
+                            tracing::warn!("discovery control stream error: {err:#}; continuing without rendezvous");
+                            break;
+                        }
+                    }
+                }
+            }
+            std::future::pending::<Result<()>>().await
+        };
+
+        let res = tokio::select! {
+            res = accept_loop(server, hub.clone()) => res,
+            res = run_ffmpeg(&file, hub) => res,
             res = punch_loop => res,
-        }
+            res = rendezvous_loop => res,
+        };
+        drop(_cert_dir);
+        res
     }
 }
 
@@ -467,10 +534,10 @@ fn is_video_keyframe(moof_box: &[u8], video_track: u32) -> Result<bool> {
                 None => default_flags, // if there are none we fall back on tfhd flags
             };
             // if the "first_sample_flags" field is present it takes precedence over flags for the first sample
-            if i == 0 {
-                if let Some(first_flags) = trun.first_sample_flags {
-                    flags = first_flags;
-                }
+            if i == 0
+                && let Some(first_flags) = trun.first_sample_flags
+            {
+                flags = first_flags;
             }
 
             // extract bits 24-25 = sample_depends_on
@@ -536,12 +603,12 @@ fn detect_publisher_ipv6() -> Result<Ipv6Addr> {
             IpAddr::V6(Ipv6Addr::new(0x2001, 0x4860, 0x4860, 0, 0, 0, 0, 0x8888)),
             80,
         );
-        if sock.connect(probe).is_ok() {
-            if let Ok(SocketAddr::V6(local)) = sock.local_addr() {
-                let ip = *local.ip();
-                if is_global_unicast(ip) || is_unique_local(ip) {
-                    return Ok(ip);
-                }
+        if sock.connect(probe).is_ok()
+            && let Ok(SocketAddr::V6(local)) = sock.local_addr()
+        {
+            let ip = *local.ip();
+            if is_global_unicast(ip) || is_unique_local(ip) {
+                return Ok(ip);
             }
         }
     }
@@ -590,8 +657,8 @@ mod tests {
         assert_eq!(pick_ipv6(unusable), None);
     }
 
-    /*
     #[tokio::test]
+    #[ignore = "requires vid/test.mp4 and ffmpeg"]
     async fn publish_and_subscribe_streams_fmp4_and_intercepts_punch() {
         let video = Path::new(env!("CARGO_MANIFEST_DIR")).join("vid/test.mp4");
         let pub_node_id = [42u8; 32];
@@ -641,7 +708,7 @@ mod tests {
         // Take a punch assertion channel by polling before moving publisher into run(),
         // or inspect after spawning — drive the QUIC endpoint by starting subscriber too.
         let (mut reader, writer) = tokio::io::duplex(64 * 1024);
-        let sub_task = tokio::spawn(crate::subscribe_with_discovery(addr, writer, None));
+        let sub_task = tokio::spawn(crate::subscribe(addr, writer));
 
         let stolen =
             tokio::time::timeout(Duration::from_secs(5), publisher.thief_mut().recv_punch())
@@ -724,5 +791,4 @@ mod tests {
         let res = Publisher::bind("/nonexistent/halo-missing-video.mp4", [0u8; 32]);
         assert!(res.is_err());
     }
-    */
 }
