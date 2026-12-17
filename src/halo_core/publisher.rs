@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use bytes::{Bytes, BytesMut};
+use local_ip_address::list_afinet_netifas;
 use mp4::ReadBox;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
@@ -22,6 +23,8 @@ use moq_transport::{
     session::{Publisher as MoqPublisher, Transport, transport::Session as TransportSession},
 };
 
+use crate::halo_core::discovery::PublisherRegistration;
+use crate::halo_core::thief_socket::{DEFAULT_PUNCH_COUNT, DEFAULT_PUNCH_INTERVAL};
 use crate::halo_protocol::node::{DEFAULT_PORT, encode_ticket};
 
 const MAX_CHAT_MESSAGE_BYTES: usize = 4096;
@@ -40,30 +43,24 @@ pub struct AudioInput {
 }
 
 fn detect_publisher_ip() -> Result<IpAddr> {
-    let destinations = [
-        SocketAddr::new(IpAddr::V6("2001:4860:4860::8888".parse()?), 53),
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 53),
-    ];
-
-    let mut errors = Vec::new();
-    for destination in destinations {
-        let bind = match destination {
-            SocketAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
-            SocketAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
-        };
-        match UdpSocket::bind(bind).and_then(|socket| {
-            socket.connect(destination)?;
-            socket.local_addr()
-        }) {
-            Ok(address) => return Ok(address.ip()),
-            Err(error) => errors.push(format!("{destination}: {error}")),
+    match detect_publisher_ipv6() {
+        Ok(ip) => Ok(IpAddr::V6(ip)),
+        Err(v6_err) => {
+            let destination = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 53);
+            let bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
+            UdpSocket::bind(bind)
+                .and_then(|socket| {
+                    socket.connect(destination)?;
+                    socket.local_addr()
+                })
+                .map(|address| address.ip())
+                .map_err(|v4_err| {
+                    anyhow::anyhow!(
+                        "impossible de détecter une adresse IPv6 ou IPv4 utilisable : IPv6 ({v6_err:#}); IPv4 {destination} ({v4_err})"
+                    )
+                })
         }
     }
-
-    anyhow::bail!(
-        "impossible de détecter une adresse IPv6 ou IPv4 utilisable : {}",
-        errors.join("; ")
-    )
 }
 
 // fMP4 (moof + mdat) fragment
@@ -97,8 +94,11 @@ struct Hub {
 /// and await [`Publisher::run`].
 pub struct Publisher {
     source: VideoSource,
+    node_id: [u8; 32],
     ticket: String,
     server: quic::Server,
+    thief: crate::halo_core::thief_socket::ThiefHandle,
+    registration: Option<PublisherRegistration>,
     chat_listener: std::net::TcpListener,
     chat_tx: broadcast::Sender<ChatMessage>,
     _cert_dir: tempfile::TempDir,
@@ -150,18 +150,22 @@ impl Publisher {
         }
     }
 
-    fn bind_source(source: VideoSource, node_id: [u8; 32]) -> Result<Self> {
-        let dir = tempfile::tempdir().context("failed to create temp dir for certificate")?;
-        let (cert, key) = write_self_signed(dir.path())?;
-
-        let mut tls_args = tls::Args {
-            disable_verify: true,
-            ..Default::default()
+    /// Binds the publisher and optionally discovers its externally visible IP address
+    /// and registers with a `halo-discovery` rendezvous server.
+    pub async fn bind_with_discovery(
+        file: impl AsRef<Path>,
+        node_id: [u8; 32],
+        discovery: Option<SocketAddr>,
+    ) -> Result<Self> {
+        let bind = if discovery.is_some_and(|s| s.is_ipv4()) {
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), DEFAULT_PORT)
+        } else {
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), DEFAULT_PORT)
         };
-        tls_args.cert.push(cert);
-        tls_args.key.push(key);
-        let tls = tls_args.load()?;
+        Self::bind_with(file.as_ref(), node_id, bind, None, discovery).await
+    }
 
+    fn bind_source(source: VideoSource, node_id: [u8; 32]) -> Result<Self> {
         let ip = match std::env::var("HALO_PUBLISHER_IP") {
             Ok(value) => value
                 .parse::<IpAddr>()
@@ -176,10 +180,75 @@ impl Publisher {
             IpAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), DEFAULT_PORT),
             IpAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), DEFAULT_PORT),
         };
-        let quic_config = quic::Config::new(bind, None, tls)?;
+        let socket = UdpSocket::bind(bind)
+            .with_context(|| format!("failed to bind UDP socket to {bind}"))?;
+
+        Self::bind_with_socket(source, node_id, socket, ip)
+    }
+
+    async fn bind_with(
+        path: &Path,
+        node_id: [u8; 32],
+        bind: SocketAddr,
+        advertise_ip: Option<IpAddr>,
+        discovery: Option<SocketAddr>,
+    ) -> Result<Self> {
+        anyhow::ensure!(path.is_file(), "video file not found: {}", path.display());
+
+        let socket = UdpSocket::bind(bind)
+            .with_context(|| format!("failed to bind UDP socket to {bind}"))?;
+
+        let observed = match discovery {
+            Some(server) => Some(
+                crate::halo_core::discovery::discover_external_addr(&socket, server).await?,
+            ),
+            None => None,
+        };
+
+        let ip = match (advertise_ip, observed) {
+            (Some(ip), _) => ip,
+            (None, Some(addr)) => addr.ip(),
+            (None, None) => IpAddr::V6(detect_publisher_ipv6()?),
+        };
+
+        // Start MoQ + ThiefSocket before registering so incoming punches/connections can be handled immediately.
+        let mut publisher =
+            Self::bind_with_socket(VideoSource::File(path.to_path_buf()), node_id, socket, ip)?;
+        if let (Some(server), Some(moq_addr)) = (discovery, observed) {
+            let reg =
+                crate::halo_core::discovery::register_publisher(server, node_id, moq_addr).await?;
+            publisher.registration = Some(reg);
+        }
+
+        Ok(publisher)
+    }
+
+    fn bind_with_socket(
+        source: VideoSource,
+        node_id: [u8; 32],
+        socket: UdpSocket,
+        ip: IpAddr,
+    ) -> Result<Self> {
+        // Generate a temporary self-signed certificate in a temporary directory.
+        let dir = tempfile::tempdir().context("failed to create temp dir for certificate")?;
+        let (cert, key) = write_self_signed(dir.path())?;
+
+        // Configure TLS arguments (no verification)
+        let mut tls_args = tls::Args {
+            disable_verify: true,
+            ..Default::default()
+        };
+        tls_args.cert.push(cert);
+        tls_args.key.push(key);
+        let tls = tls_args.load()?;
+
+        let (thief_wrapper, thief) = crate::halo_core::thief_socket::thief_socket_pair();
+        let quic_config =
+            quic::Config::with_socket(socket, None, tls).with_socket_wrapper(thief_wrapper);
         let endpoint = quic::Endpoint::new(quic_config)?;
         let server = endpoint.server.context("TLS config missing")?;
-        let chat_listener = std::net::TcpListener::bind(bind)
+        let local_addr = server.local_addr()?;
+        let chat_listener = std::net::TcpListener::bind(local_addr)
             .context("failed to bind chat TCP listener on the HALO port")?;
         chat_listener
             .set_nonblocking(true)
@@ -189,7 +258,7 @@ impl Publisher {
         let ticket = encode_ticket(&node_id, ip);
 
         tracing::info!(
-            listen = %server.local_addr()?,
+            listen = %local_addr,
             source = %source.description(),
             ticket = %ticket,
             "publisher ready, waiting for subscribers"
@@ -197,8 +266,11 @@ impl Publisher {
 
         Ok(Self {
             source,
+            node_id,
             ticket,
             server,
+            thief,
+            registration: None,
             chat_listener,
             chat_tx,
             _cert_dir: dir,
@@ -212,7 +284,16 @@ impl Publisher {
 
     /// Returns the local socket address the QUIC server is listening on.
     pub fn local_addr(&self) -> Result<SocketAddr> {
-        Ok(self.server.local_addr()?)
+        self.server.local_addr()
+    }
+
+    /// Send a `HALO_PUNCH` UDP datagram from this publisher's QUIC socket to open a firewall pinhole.
+    pub async fn punch_peer(&self, target: SocketAddr) -> Result<()> {
+        self.thief.punch_peer(target, self.node_id).await
+    }
+
+    pub fn thief_mut(&mut self) -> &mut crate::halo_core::thief_socket::ThiefHandle {
+        &mut self.thief
     }
 
     pub fn chat_sender(&self) -> broadcast::Sender<ChatMessage> {
@@ -235,7 +316,21 @@ impl Publisher {
     /// Audio samples must be interleaved signed 16-bit PCM at the provided sample rate
     /// and channel count. When provided, FFmpeg reads them from stdin and encodes AAC.
     pub async fn run_with_audio(self, audio: Option<AudioInput>) -> Result<()> {
-        let (init, _) = watch::channel(None);
+        let Self {
+            source,
+            node_id,
+            server,
+            mut thief,
+            registration,
+            chat_listener,
+            chat_tx,
+            _cert_dir,
+            ..
+        } = self;
+
+        // The init segment is shared for all subscribers so they can decode the stream properly
+        let (init, _) = watch::channel(None); // It gets populated when the first subscriber comes
+        // Broadcast channel for fragments, so every subscriber can read from it at the same time. Max fragments is 1024 (because why not + audio track)
         let (live, _) = broadcast::channel(1024);
         let hub = Arc::new(Hub {
             init,
@@ -243,21 +338,58 @@ impl Publisher {
             first_peer: Notify::new(),
         });
 
-        let Self {
-            source,
-            server,
-            chat_listener,
-            chat_tx,
-            _cert_dir,
-            ..
-        } = self;
         let chat_listener = TcpListener::from_std(chat_listener)?;
 
-        tokio::select! {
+        let punch_sender = thief.sender();
+        let punch_loop = async {
+            while let Some(punch) = thief.recv_punch().await {
+                tracing::info!(from = %punch.from, has_node_id = punch.node_id.is_some(), "received HALO_PUNCH");
+            }
+            std::future::pending::<Result<()>>().await
+        };
+
+        let rendezvous_loop = async move {
+            if let Some(mut reg) = registration {
+                // shortcut: no auto-reconnect if halo-discovery disconnects mid-stream; existing MoQ viewers stay connected
+                loop {
+                    match reg.next_incoming_peer().await {
+                        Ok(Some(sub_addr)) => {
+                            tracing::info!(peer = %sub_addr, "rendezvous announced incoming peer; punching firewall");
+                            let sender = punch_sender.clone();
+                            tokio::spawn(async move {
+                                sender
+                                    .punch_burst(
+                                        sub_addr,
+                                        node_id,
+                                        DEFAULT_PUNCH_COUNT,
+                                        DEFAULT_PUNCH_INTERVAL,
+                                    )
+                                    .await;
+                            });
+                        }
+                        Ok(None) => {
+                            tracing::warn!("discovery control stream closed; continuing without rendezvous");
+                            break;
+                        }
+                        Err(err) => {
+                            tracing::warn!("discovery control stream error: {err:#}; continuing without rendezvous");
+                            break;
+                        }
+                    }
+                }
+            }
+            std::future::pending::<Result<()>>().await
+        };
+
+        let res = tokio::select! {
             res = accept_loop(server, hub.clone()) => res,
             res = run_chat(chat_listener, chat_tx) => res,
             res = run_ffmpeg(&source, hub, audio) => res,
-        }
+            res = punch_loop => res,
+            res = rendezvous_loop => res,
+        };
+        drop(_cert_dir);
+        res
     }
 }
 
@@ -706,10 +838,10 @@ fn is_video_keyframe(moof_box: &[u8], video_track: u32) -> Result<bool> {
                 None => default_flags, // if there are none we fall back on tfhd flags
             };
             // if the "first_sample_flags" field is present it takes precedence over flags for the first sample
-            if i == 0 {
-                if let Some(first_flags) = trun.first_sample_flags {
-                    flags = first_flags;
-                }
+            if i == 0
+                && let Some(first_flags) = trun.first_sample_flags
+            {
+                flags = first_flags;
             }
 
             // extract bits 24-25 = sample_depends_on
@@ -740,9 +872,167 @@ fn write_self_signed(dir: &Path) -> Result<(PathBuf, PathBuf)> {
     Ok((cert, key))
 }
 
+fn is_global_unicast(ip: Ipv6Addr) -> bool {
+    (ip.segments()[0] & 0xe000) == 0x2000
+}
+
+fn is_unique_local(ip: Ipv6Addr) -> bool {
+    (ip.segments()[0] & 0xfe00) == 0xfc00
+}
+
+fn pick_ipv6(addrs: impl IntoIterator<Item = IpAddr>) -> Option<Ipv6Addr> {
+    let mut ula = None;
+    for addr in addrs {
+        let IpAddr::V6(ip) = addr else {
+            continue;
+        };
+        if is_global_unicast(ip) {
+            return Some(ip);
+        }
+        if ula.is_none() && is_unique_local(ip) {
+            ula = Some(ip);
+        }
+    }
+    ula
+}
+
+/// Find a routable non-loopback IPv6 address for the join ticket.
+///
+/// Avoids `local_ip_address::local_ipv6()`, which fails on Linux when the default IPv6 route
+/// has no `RTA_PREFSRC` because its `RTM_GETADDR` fallback checks `IFA_LOCAL` instead of `IFA_ADDRESS`.
+fn detect_publisher_ipv6() -> Result<Ipv6Addr> {
+    // UDP connect sends no packets; it asks the kernel for RFC 6724 source address selection.
+    if let Ok(sock) = UdpSocket::bind((Ipv6Addr::UNSPECIFIED, 0)) {
+        let probe = SocketAddr::new(
+            IpAddr::V6(Ipv6Addr::new(0x2001, 0x4860, 0x4860, 0, 0, 0, 0, 0x8888)),
+            80,
+        );
+        if sock.connect(probe).is_ok()
+            && let Ok(SocketAddr::V6(local)) = sock.local_addr()
+        {
+            let ip = *local.ip();
+            if is_global_unicast(ip) || is_unique_local(ip) {
+                return Ok(ip);
+            }
+        }
+    }
+
+    let ifas = list_afinet_netifas().context("failed to list network interfaces")?;
+    pick_ipv6(ifas.into_iter().filter(|(name, _)| name != "lo").map(|(_, ip)| ip)).context(
+        "failed to find a routable IPv6 address (global or ULA); loopback and link-local (fe80::) cannot be used in a ticket",
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn pick_ipv6_prefers_global_and_ignores_loopback_and_link_local() {
+        let addrs = [
+            IpAddr::V6(Ipv6Addr::LOCALHOST),
+            IpAddr::V6("fe80::1".parse().unwrap()),
+            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10)),
+            IpAddr::V6("fd12:3456:789a::1".parse().unwrap()),
+            IpAddr::V6("2a01:cb00:1234::42".parse().unwrap()),
+        ];
+        assert_eq!(
+            pick_ipv6(addrs),
+            Some("2a01:cb00:1234::42".parse().unwrap())
+        );
+
+        let ula_only = [
+            IpAddr::V6(Ipv6Addr::LOCALHOST),
+            IpAddr::V6("fe80::1".parse().unwrap()),
+            IpAddr::V6("fd12:3456:789a::1".parse().unwrap()),
+        ];
+        assert_eq!(
+            pick_ipv6(ula_only),
+            Some("fd12:3456:789a::1".parse().unwrap())
+        );
+
+        let unusable = [
+            IpAddr::V6(Ipv6Addr::LOCALHOST),
+            IpAddr::V6("fe80::1".parse().unwrap()),
+            IpAddr::V6("::ffff:192.0.2.1".parse().unwrap()),
+        ];
+        assert_eq!(pick_ipv6(unusable), None);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires vid/test.mp4 and ffmpeg"]
+    async fn publish_and_subscribe_streams_fmp4_and_intercepts_punch() {
+        let video = Path::new(env!("CARGO_MANIFEST_DIR")).join("vid/test.mp4");
+        let pub_node_id = [42u8; 32];
+        let mut publisher = Publisher::bind_with(
+            &video,
+            pub_node_id,
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 0),
+            Some(IpAddr::V6(Ipv6Addr::LOCALHOST)),
+            None,
+        )
+        .await
+        .unwrap();
+
+        let decoded = crate::decode_ticket(publisher.ticket()).unwrap();
+        assert_eq!(decoded.node_id, pub_node_id);
+        assert_eq!(decoded.ip, IpAddr::V6(Ipv6Addr::LOCALHOST));
+
+        let addr = publisher.server.local_addr().unwrap();
+
+        // Fire a HALO_PUNCH UDP packet from a peer socket and verify ThiefSocket steals it
+        // AND verify punch_peer sends a HALO_PUNCH back from the publisher's QUIC socket.
+        let peer_sock = tokio::net::UdpSocket::bind("[::1]:0").await.unwrap();
+        let peer_addr = peer_sock.local_addr().unwrap();
+        let peer_node_id = [7u8; 32];
+
+        publisher.punch_peer(peer_addr).await.unwrap();
+        let mut recv_buf = [0u8; 128];
+        let (n, from) =
+            tokio::time::timeout(Duration::from_secs(2), peer_sock.recv_from(&mut recv_buf))
+                .await
+                .expect("timed out waiting for outbound HALO_PUNCH")
+                .unwrap();
+        assert_eq!(from, addr);
+        assert_eq!(
+            crate::parse_punch(from, &recv_buf[..n]),
+            Some(crate::PunchPacket {
+                from: addr,
+                node_id: Some(pub_node_id),
+            })
+        );
+
+        peer_sock
+            .send_to(&crate::encode_punch(&peer_node_id), addr)
+            .await
+            .unwrap();
+
+        // Take a punch assertion channel by polling before moving publisher into run(),
+        // or inspect after spawning — drive the QUIC endpoint by starting subscriber too.
+        let (mut reader, writer) = tokio::io::duplex(64 * 1024);
+        let sub_task = tokio::spawn(crate::subscribe(addr, writer));
+
+        let stolen =
+            tokio::time::timeout(Duration::from_secs(5), publisher.thief_mut().recv_punch())
+                .await
+                .expect("timed out waiting for stolen HALO_PUNCH")
+                .expect("punch channel closed");
+        assert_eq!(stolen.from, peer_addr);
+        assert_eq!(stolen.node_id, Some(peer_node_id));
+
+        let pub_task = tokio::spawn(publisher.run());
+
+        let mut header = [0u8; 8];
+        tokio::time::timeout(Duration::from_secs(10), reader.read_exact(&mut header))
+            .await
+            .expect("timed out waiting for fMP4 stream")
+            .expect("failed to read fMP4 header");
+        assert_eq!(&header[4..8], b"ftyp");
+
+        sub_task.abort();
+        pub_task.abort();
+    }
 
     fn mp4_box(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
         let size = (8 + payload.len()) as u32;
