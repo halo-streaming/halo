@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::process::Command;
-use tokio::sync::{Notify, broadcast, watch};
+use tokio::sync::{Notify, broadcast, mpsc, watch};
 
 use moq_native_ietf::{quic, tls};
 use moq_transport::{
@@ -31,6 +31,12 @@ pub struct ChatMessage {
     pub sender_id: String,
     pub author: String,
     pub content: String,
+}
+
+pub struct AudioInput {
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub samples: mpsc::Receiver<Vec<i16>>,
 }
 
 fn detect_publisher_ip() -> Result<IpAddr> {
@@ -221,6 +227,14 @@ impl Publisher {
     ///
     /// Callers handle cancellation (e.g., Ctrl+C) by dropping or `tokio::select!`-ing this future.
     pub async fn run(self) -> Result<()> {
+        self.run_with_audio(None).await
+    }
+
+    /// Accepts subscribers and publishes video with optional live microphone PCM audio.
+    ///
+    /// Audio samples must be interleaved signed 16-bit PCM at the provided sample rate
+    /// and channel count. When provided, FFmpeg reads them from stdin and encodes AAC.
+    pub async fn run_with_audio(self, audio: Option<AudioInput>) -> Result<()> {
         let (init, _) = watch::channel(None);
         let (live, _) = broadcast::channel(1024);
         let hub = Arc::new(Hub {
@@ -242,7 +256,7 @@ impl Publisher {
         tokio::select! {
             res = accept_loop(server, hub.clone()) => res,
             res = run_chat(chat_listener, chat_tx) => res,
-            res = run_ffmpeg(&source, hub) => res,
+            res = run_ffmpeg(&source, hub, audio) => res,
         }
     }
 }
@@ -430,12 +444,30 @@ async fn feed_peer(
 /// Turn the video source into fragmented MP4 with ffmpeg and hand it to the hub.
 /// moq-pub expects a single H.264 video track in low-latency fMP4 (one fragment per
 /// frame) and doesn't handle EOF yet, so we re-encode to that shape and loop the input.
-async fn run_ffmpeg(source: &VideoSource, hub: Arc<Hub>) -> Result<()> {
+async fn run_ffmpeg(source: &VideoSource, hub: Arc<Hub>, audio: Option<AudioInput>) -> Result<()> {
     hub.first_peer.notified().await;
     tracing::info!("starting ffmpeg");
 
     let mut command = Command::new("ffmpeg");
     command.args(["-hide_banner", "-loglevel", "error"]);
+    let audio_input = audio.as_ref().map(|_| 0);
+    let video_input = if let Some(audio) = &audio {
+        command.args([
+            "-thread_queue_size",
+            "8",
+            "-f",
+            "s16le",
+            "-ar",
+            &audio.sample_rate.to_string(),
+            "-ac",
+            &audio.channels.to_string(),
+            "-i",
+            "pipe:0",
+        ]);
+        1
+    } else {
+        0
+    };
     match source {
         VideoSource::File(path) => {
             command.args(["-re", "-stream_loop", "-1", "-i"]);
@@ -445,12 +477,22 @@ async fn run_ffmpeg(source: &VideoSource, hub: Arc<Hub>) -> Result<()> {
             #[cfg(target_os = "linux")]
             {
                 command.args([
+                    "-fflags",
+                    "nobuffer",
+                    "-flags",
+                    "low_delay",
+                    "-thread_queue_size",
+                    "1",
+                    "-probesize",
+                    "32",
+                    "-analyzeduration",
+                    "0",
                     "-f",
                     "v4l2",
                     "-framerate",
                     "30",
                     "-video_size",
-                    "1280x720",
+                    "640x480",
                     "-i",
                 ]);
                 command.arg(device);
@@ -463,21 +505,33 @@ async fn run_ffmpeg(source: &VideoSource, hub: Arc<Hub>) -> Result<()> {
         }
     }
 
+    let video_map = format!("{video_input}:v:0");
+    let audio_map = audio_input
+        .map(|index| format!("{index}:a:0"))
+        .unwrap_or_else(|| format!("{video_input}:a:0?"));
+    let encoder_preset = if matches!(source, VideoSource::Camera(_)) {
+        "ultrafast"
+    } else {
+        "veryfast"
+    };
+
     let mut child = command
         .args([
             "-map",
-            "0:v:0",
+            &video_map,
             "-map",
-            "0:a:0?", // "?" = we can have an audio track, or not
+            &audio_map,
             // Video track flags
             "-c:v",
             "libx264", // codec = H.264
             "-profile:v",
             "main",
             "-preset",
-            "veryfast",
+            encoder_preset,
             "-tune",
             "zerolatency",
+            "-bf",
+            "0",
             "-pix_fmt",
             "yuv420p", // pixel format
             "-g",
@@ -502,13 +556,41 @@ async fn run_ffmpeg(source: &VideoSource, hub: Arc<Hub>) -> Result<()> {
             "empty_moov+separate_moof+omit_tfhd_offset",
             "-frag_duration",
             "1000",
+            "-flush_packets",
+            "1",
             "-",
         ])
-        .stdin(Stdio::null())
+        .stdin(if audio.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
         .context("failed to start ffmpeg (is it installed and on PATH?)")?;
+
+    let audio_task = if let Some(mut audio) = audio {
+        let mut stdin = child
+            .stdin
+            .take()
+            .context("ffmpeg audio stdin unavailable")?;
+        Some(tokio::spawn(async move {
+            while let Some(samples) = audio.samples.recv().await {
+                let mut bytes = Vec::with_capacity(samples.len() * 2);
+                for sample in samples {
+                    bytes.extend_from_slice(&sample.to_le_bytes());
+                }
+                stdin
+                    .write_all(&bytes)
+                    .await
+                    .context("failed to write microphone audio to ffmpeg")?;
+            }
+            Ok::<(), anyhow::Error>(())
+        }))
+    } else {
+        None
+    };
 
     let mut stdout = child.stdout.take().context("ffmpeg stdout unavailable")?;
     let mut buf = BytesMut::new();
@@ -561,6 +643,9 @@ async fn run_ffmpeg(source: &VideoSource, hub: Arc<Hub>) -> Result<()> {
         }
     }
 
+    if let Some(audio_task) = audio_task {
+        audio_task.abort();
+    }
     let status = child.wait().await?;
     anyhow::bail!("ffmpeg exited unexpectedly: {status}")
 }
